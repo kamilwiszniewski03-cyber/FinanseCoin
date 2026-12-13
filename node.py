@@ -1,79 +1,117 @@
+#!/usr/bin/env python3
 """
-FinanseCoin Network (FNC)
-Prototyp edukacyjny blockchaina.
-Nie jest gotowy do uruchomienia jako publiczna kryptowaluta.
+FinanseCoin (FNC) — lokalny prototyp edukacyjny.
+
+WAŻNE:
+- To NIE jest gotowa, bezpieczna kryptowaluta ani fork Bitcoina.
+- Brakuje m.in. podpisanych transakcji, portfeli, sieci P2P, konsensusu
+  między wieloma węzłami, synchronizacji, ochrony przed atakami i audytu.
+- API domyślnie nasłuchuje wyłącznie na 127.0.0.1 (lokalnie).
+- Nie używaj tego kodu do przechowywania ani przesyłania prawdziwych pieniędzy.
+
+Uruchomienie:
+    python node.py
+
+Sprawdzenie:
+    http://127.0.0.1:8332/status
+    http://127.0.0.1:8332/chain
+
+Wydobycie bloku:
+    POST http://127.0.0.1:8332/mine
+    JSON: {"miner": "TwojaNazwa"}
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
-import time
 import os
-
+import threading
+import time
 from dataclasses import dataclass, asdict
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import RLock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
 
 
-# =====================================
-# USTAWIENIA FINANSECOIN
-# =====================================
+# ---------------------------------------------------------------------------
+# PARAMETRY PROTOTYPU
+# ---------------------------------------------------------------------------
 
 COIN = "FNC"
+PROJECT_NAME = "FinanseCoin"
 NETWORK_NAME = "FinanseCoin Network"
+
+DECIMALS = 8
+UNITS_PER_COIN = 10 ** DECIMALS
 
 MAX_SUPPLY = 1_000_000_000
 CREATOR_RESERVE = 200_000_000
-MINING_SUPPLY = 800_000_000
+MINING_SUPPLY = MAX_SUPPLY - CREATOR_RESERVE
 
-UNITS = 100_000_000
+MAX_SUPPLY_UNITS = MAX_SUPPLY * UNITS_PER_COIN
+MINING_SUPPLY_UNITS = MINING_SUPPLY * UNITS_PER_COIN
 
-BLOCK_TIME_SECONDS = 60
+# Przybliżona emisja startowa. Łączna emisja kopalniana jest ograniczona
+# twardym limitem 800 000 000 FNC.
+INITIAL_REWARD_UNITS = 190_476_190_476
+HALVING_INTERVAL = 210_000
 
-# Około 4 lata przy blokach co minutę
-HALVING_INTERVAL = 2_102_400
+TARGET_BLOCK_SECONDS = 60       # cel projektowy, nie egzekwowany przez prototyp
+DIFFICULTY_ZEROES = 4           # demonstracyjna trudność PoW
+API_HOST = "127.0.0.1"
+API_PORT = 8332
 
-# Trudność demonstracyjna
-DIFFICULTY = 4
+DATA_DIR = Path(__file__).resolve().parent / "finansecoin_data"
+CHAIN_FILE = DATA_DIR / "chain.json"
 
-# Początkowa nagroda w najmniejszych jednostkach
-INITIAL_REWARD = (
-    MINING_SUPPLY * UNITS
-) // (HALVING_INTERVAL * 2)
-
-MINING_LIMIT = MINING_SUPPLY * UNITS
-
-CHAIN_FILE = "finansecoin_chain.json"
+MAX_MINER_NAME_LENGTH = 64
+MAX_REQUEST_BYTES = 4096
 
 
-# =====================================
+# ---------------------------------------------------------------------------
 # FUNKCJE POMOCNICZE
-# =====================================
+# ---------------------------------------------------------------------------
 
-def canonical_json(data):
+def canonical_json(data: dict[str, Any]) -> str:
+    """Stały format JSON, aby hash był zawsze obliczany tak samo."""
     return json.dumps(
         data,
         sort_keys=True,
-        separators=(",", ":")
-    ).encode("utf-8")
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
 
 
-def format_coins(units):
-    return units / UNITS
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def calculate_hash(data):
-    return hashlib.sha256(
-        canonical_json(data)
-    ).hexdigest()
+def format_coins(units: int) -> str:
+    whole, fraction = divmod(units, UNITS_PER_COIN)
+    return f"{whole}.{fraction:0{DECIMALS}d}"
 
 
-# =====================================
+def reward_for_height(height: int, already_mined_units: int) -> int:
+    """Nagroda za blok; nigdy nie przekroczy puli przeznaczonej na mining."""
+    if height <= 0 or already_mined_units >= MINING_SUPPLY_UNITS:
+        return 0
+
+    halvings = (height - 1) // HALVING_INTERVAL
+    if halvings >= 64:
+        return 0
+
+    reward = INITIAL_REWARD_UNITS >> halvings
+    remaining = MINING_SUPPLY_UNITS - already_mined_units
+    return max(0, min(reward, remaining))
+
+
+# ---------------------------------------------------------------------------
 # BLOK
-# =====================================
+# ---------------------------------------------------------------------------
 
 @dataclass
 class Block:
-
     height: int
     timestamp: int
     previous_hash: str
@@ -82,467 +120,332 @@ class Block:
     nonce: int = 0
     hash: str = ""
 
-    def hash_data(self):
-        data = asdict(self)
-        data.pop("hash")
-        return data
+    def payload(self) -> dict[str, Any]:
+        return {
+            "height": self.height,
+            "timestamp": self.timestamp,
+            "previous_hash": self.previous_hash,
+            "miner": self.miner,
+            "reward_units": self.reward_units,
+            "nonce": self.nonce,
+        }
 
-    def calculate_hash(self):
-        return calculate_hash(self.hash_data())
+    def calculate_hash(self) -> str:
+        return sha256_hex(canonical_json(self.payload()))
 
-    def mine(self):
-
-        target = "0" * DIFFICULTY
-
+    def mine(self, difficulty_zeroes: int) -> None:
+        target = "0" * difficulty_zeroes
         while True:
-
-            self.hash = self.calculate_hash()
-
-            if self.hash.startswith(target):
+            candidate = self.calculate_hash()
+            if candidate.startswith(target):
+                self.hash = candidate
                 return
-
             self.nonce += 1
 
-    def to_dict(self):
-        return asdict(self)
+    def to_dict(self) -> dict[str, Any]:
+        result = self.payload()
+        result["hash"] = self.hash
+        return result
 
     @classmethod
-    def from_dict(cls, data):
-        return cls(**data)
+    def from_dict(cls, data: dict[str, Any]) -> "Block":
+        required = {
+            "height", "timestamp", "previous_hash", "miner",
+            "reward_units", "nonce", "hash",
+        }
+        if not isinstance(data, dict) or set(data.keys()) != required:
+            raise ValueError("Format bloku jest nieprawidłowy.")
 
-
-# =====================================
-# GŁÓWNY WĘZEŁ FINANSECOIN
-# =====================================
-
-class FinanseCoinNode:
-
-    def __init__(self):
-
-        self.chain = []
-        self.lock = RLock()
-
-        self.load_chain()
-
-    # ---------------------------------
-    # BLOK GENESIS
-    # ---------------------------------
-
-    def create_genesis_block(self):
-
-        block = Block(
-            height=0,
-            timestamp=0,
-            previous_hash="0" * 64,
-            miner="FinanseCoin",
-            reward_units=0,
-            nonce=0
+        block = cls(
+            height=data["height"],
+            timestamp=data["timestamp"],
+            previous_hash=data["previous_hash"],
+            miner=data["miner"],
+            reward_units=data["reward_units"],
+            nonce=data["nonce"],
+            hash=data["hash"],
         )
-
-        block.hash = block.calculate_hash()
-
         return block
 
-    # ---------------------------------
-    # NAGRODA ZA KOPANIE
-    # ---------------------------------
 
-    def reward_for_height(self, height):
+# ---------------------------------------------------------------------------
+# ŁAŃCUCH
+# ---------------------------------------------------------------------------
 
-        if height <= 0:
-            return 0
+class FinanseCoinNode:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.chain: list[Block] = []
+        self.load_chain()
 
-        halvings = (height - 1) // HALVING_INTERVAL
-
-        if halvings >= 64:
-            return 0
-
-        return INITIAL_REWARD >> halvings
-
-    # ---------------------------------
-    # SUMA WYEMITOWANYCH MONET
-    # ---------------------------------
-
-    def mined_supply(self):
-
-        return sum(
-            block.reward_units
-            for block in self.chain
+    @staticmethod
+    def create_genesis_block() -> Block:
+        # Stały blok początkowy — identyczny dla każdego uruchomienia tej wersji.
+        genesis = Block(
+            height=0,
+            timestamp=1_735_689_600,
+            previous_hash="0" * 64,
+            miner="FinanseCoin Genesis",
+            reward_units=0,
+            nonce=0,
         )
+        genesis.mine(DIFFICULTY_ZEROES)
+        return genesis
 
-    # ---------------------------------
-    # KOPANIE BLOKU
-    # ---------------------------------
+    def mined_supply(self) -> int:
+        return sum(block.reward_units for block in self.chain)
 
-    def mine_block(self, miner):
-
+    def create_block(self, miner: str) -> Block:
         if not isinstance(miner, str):
-            raise ValueError("Nieprawidłowy górnik")
+            raise ValueError("Nazwa górnika musi być tekstem.")
 
         miner = miner.strip()
-
-        if not miner or len(miner) > 128:
-            raise ValueError("Nieprawidłowa nazwa górnika")
+        if not miner or len(miner) > MAX_MINER_NAME_LENGTH:
+            raise ValueError(
+                f"Nazwa górnika musi mieć od 1 do {MAX_MINER_NAME_LENGTH} znaków."
+            )
 
         with self.lock:
-
             height = len(self.chain)
-
-            reward = self.reward_for_height(height)
-
-            remaining = MINING_LIMIT - self.mined_supply()
-
-            reward = min(reward, remaining)
+            previous = self.chain[-1]
+            reward = reward_for_height(height, self.mined_supply())
 
             if reward <= 0:
-                raise ValueError(
-                    "Zakończono emisję monet przeznaczonych do kopania"
-                )
-
-            previous = self.chain[-1]
+                raise ValueError("Zakończono emisję monet przeznaczonych na mining.")
 
             block = Block(
                 height=height,
-                timestamp=max(
-                    int(time.time()),
-                    previous.timestamp + 1
-                ),
+                timestamp=max(int(time.time()), previous.timestamp + 1),
                 previous_hash=previous.hash,
                 miner=miner,
-                reward_units=reward
+                reward_units=reward,
             )
-
-            block.mine()
-
+            block.mine(DIFFICULTY_ZEROES)
             self.chain.append(block)
 
-            self.save_chain()
+            try:
+                self.save_chain()
+            except Exception:
+                self.chain.pop()
+                raise
 
             return block
 
-    # ---------------------------------
-    # SPRAWDZANIE BLOCKCHAINA
-    # ---------------------------------
-
-    def validate_chain(self):
-
-        if not self.chain:
-            return False
-
-        genesis = self.create_genesis_block()
-
-        if self.chain[0].to_dict() != genesis.to_dict():
-            return False
-
-        total = 0
-
-        target = "0" * DIFFICULTY
-
-        for height, block in enumerate(self.chain):
-
-            if block.height != height:
+    def validate_chain(self) -> bool:
+        with self.lock:
+            if not self.chain:
                 return False
 
-            if block.hash != block.calculate_hash():
+            expected_genesis = self.create_genesis_block()
+            if self.chain[0].to_dict() != expected_genesis.to_dict():
                 return False
 
-            if not block.hash.startswith(target):
-                return False
+            total_mined = 0
+            target = "0" * DIFFICULTY_ZEROES
 
-            if height == 0:
-                continue
+            for height, block in enumerate(self.chain):
+                if block.height != height:
+                    return False
+                if not isinstance(block.timestamp, int) or block.timestamp < 0:
+                    return False
+                if not isinstance(block.nonce, int) or block.nonce < 0:
+                    return False
+                if not isinstance(block.reward_units, int) or block.reward_units < 0:
+                    return False
+                if not isinstance(block.miner, str):
+                    return False
+                if not isinstance(block.previous_hash, str) or len(block.previous_hash) != 64:
+                    return False
+                if block.hash != block.calculate_hash():
+                    return False
+                if not block.hash.startswith(target):
+                    return False
 
-            previous = self.chain[height - 1]
+                if height == 0:
+                    continue
 
-            if block.previous_hash != previous.hash:
-                return False
+                previous = self.chain[height - 1]
+                if block.previous_hash != previous.hash:
+                    return False
+                if block.timestamp <= previous.timestamp:
+                    return False
 
-            if block.timestamp <= previous.timestamp:
-                return False
+                expected_reward = reward_for_height(height, total_mined)
+                if block.reward_units != expected_reward:
+                    return False
 
-            expected = self.reward_for_height(height)
+                total_mined += block.reward_units
+                if total_mined > MINING_SUPPLY_UNITS:
+                    return False
 
-            remaining = MINING_LIMIT - total
+            return total_mined == self.mined_supply()
 
-            expected = min(expected, remaining)
-
-            if block.reward_units != expected:
-                return False
-
-            total += block.reward_units
-
-            if total > MINING_LIMIT:
-                return False
-
-        return total == self.mined_supply()
-
-    # ---------------------------------
-    # ZAPIS BLOCKCHAINA
-    # ---------------------------------
-
-    def save_chain(self):
-
-        data = {
-            "blocks": [
-                block.to_dict()
-                for block in self.chain
-            ]
-        }
-
-        temporary_file = CHAIN_FILE + ".tmp"
-
-        with open(
-            temporary_file,
-            "w",
-            encoding="utf-8"
-        ) as file:
-
-            json.dump(
-                data,
-                file,
-                indent=2
+    def save_chain(self) -> None:
+        with self.lock:
+            data = {"blocks": [block.to_dict() for block in self.chain]}
+            temporary = CHAIN_FILE.with_suffix(".json.tmp")
+            temporary.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False),
+                encoding="utf-8",
             )
+            os.replace(temporary, CHAIN_FILE)
 
-        os.replace(
-            temporary_file,
-            CHAIN_FILE
-        )
+    def load_chain(self) -> None:
+        with self.lock:
+            if not CHAIN_FILE.exists():
+                self.chain = [self.create_genesis_block()]
+                self.save_chain()
+                return
 
-    # ---------------------------------
-    # WCZYTYWANIE BLOCKCHAINA
-    # ---------------------------------
+            try:
+                raw = json.loads(CHAIN_FILE.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or not isinstance(raw.get("blocks"), list):
+                    raise ValueError("Nieprawidłowy plik łańcucha.")
 
-    def load_chain(self):
+                loaded = [Block.from_dict(item) for item in raw["blocks"]]
+                self.chain = loaded
 
-        if not os.path.exists(CHAIN_FILE):
+                if not self.validate_chain():
+                    raise ValueError("Łańcuch nie przeszedł walidacji.")
+            except Exception as error:
+                raise RuntimeError(
+                    f"Nie udało się bezpiecznie wczytać blockchaina: {error}. "
+                    "Plik nie został automatycznie nadpisany."
+                ) from error
 
-            self.chain = [
-                self.create_genesis_block()
-            ]
-
-            self.save_chain()
-
-            return
-
-        try:
-
-            with open(
-                CHAIN_FILE,
-                "r",
-                encoding="utf-8"
-            ) as file:
-
-                data = json.load(file)
-
-            self.chain = [
-                Block.from_dict(item)
-                for item in data["blocks"]
-            ]
-
-            if not self.validate_chain():
-                raise ValueError("Niepoprawny blockchain")
-
-        except Exception as error:
-
-            raise RuntimeError(
-                "Nie udało się wczytać blockchaina: "
-                + str(error)
-            )
-
-    # ---------------------------------
-    # INFORMACJE O SIECI
-    # ---------------------------------
-
-    def status(self):
-
-        return {
-            "name": "FinanseCoin",
-            "symbol": COIN,
-            "network": NETWORK_NAME,
-
-            "blocks": len(self.chain),
-
-            "mined_supply": format_coins(
-                self.mined_supply()
-            ),
-
-            "max_supply": MAX_SUPPLY,
-
-            "creator_reserve": CREATOR_RESERVE,
-
-            "mining_supply": MINING_SUPPLY,
-
-            "block_time_seconds": BLOCK_TIME_SECONDS,
-
-            "halving_interval": HALVING_INTERVAL,
-
-            "difficulty": DIFFICULTY,
-
-            "valid": self.validate_chain()
-        }
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            mined = self.mined_supply()
+            return {
+                "project": PROJECT_NAME,
+                "symbol": COIN,
+                "network": NETWORK_NAME,
+                "blocks": len(self.chain),
+                "last_height": len(self.chain) - 1,
+                "mined_supply": format_coins(mined),
+                "mining_limit": MINING_SUPPLY,
+                "creator_reserve_planned": CREATOR_RESERVE,
+                "max_supply_planned": MAX_SUPPLY,
+                "decimals": DECIMALS,
+                "target_block_seconds": TARGET_BLOCK_SECONDS,
+                "halving_interval": HALVING_INTERVAL,
+                "difficulty_zeroes": DIFFICULTY_ZEROES,
+                "valid": self.validate_chain(),
+                "mode": "local educational prototype; not production blockchain",
+            }
 
 
-# =====================================
-# URUCHOMIENIE WĘZŁA
-# =====================================
+# ---------------------------------------------------------------------------
+# API HTTP
+# ---------------------------------------------------------------------------
 
 node = FinanseCoinNode()
 
 
-# =====================================
-# API
-# =====================================
-
 class APIHandler(BaseHTTPRequestHandler):
+    server_version = "FinanseCoinPrototype/0.1"
 
-    def send_json(self, data, status=200):
-
-        body = json.dumps(
-            data,
-            indent=2
-        ).encode("utf-8")
-
+    def send_json(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
-
-        self.send_header(
-            "Content-Type",
-            "application/json; charset=utf-8"
-        )
-
-        self.send_header(
-            "Content-Length",
-            str(len(body))
-        )
-
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
-
         self.wfile.write(body)
 
-    # ---------------------------------
-    # ZAPYTANIA GET
-    # ---------------------------------
-
-    def do_GET(self):
+    def do_GET(self) -> None:
+        if self.path == "/":
+            self.send_json({
+                "name": PROJECT_NAME,
+                "symbol": COIN,
+                "endpoints": ["/status", "/chain", "/block/0"],
+                "note": "To jest lokalny prototyp edukacyjny.",
+            })
+            return
 
         if self.path == "/status":
-
             self.send_json(node.status())
+            return
 
-        elif self.path == "/chain":
+        if self.path == "/chain":
+            with node.lock:
+                self.send_json([block.to_dict() for block in node.chain])
+            return
 
-            self.send_json([
-                block.to_dict()
-                for block in node.chain
-            ])
+        if self.path.startswith("/block/"):
+            try:
+                height_text = self.path.rsplit("/", 1)[1]
+                height = int(height_text)
+                with node.lock:
+                    if height < 0 or height >= len(node.chain):
+                        self.send_json({"error": "Nie znaleziono bloku."}, 404)
+                        return
+                    self.send_json(node.chain[height].to_dict())
+            except ValueError:
+                self.send_json({"error": "Nieprawidłowy numer bloku."}, 400)
+            return
 
-        else:
+        self.send_json({"error": "Nie znaleziono endpointu."}, 404)
 
-            self.send_json(
-                {"error": "Nie znaleziono endpointu"},
-                404
-            )
-
-    # ---------------------------------
-    # ZAPYTANIA POST
-    # ---------------------------------
-
-    def do_POST(self):
-
+    def do_POST(self) -> None:
         if self.path != "/mine":
-
-            self.send_json(
-                {"error": "Nie znaleziono endpointu"},
-                404
-            )
-
+            self.send_json({"error": "Nie znaleziono endpointu."}, 404)
             return
 
         try:
-
-            length = int(
-                self.headers.get(
-                    "Content-Length",
-                    "0"
-                )
-            )
-
-            if length <= 0 or length > 4096:
-
-                self.send_json(
-                    {"error": "Nieprawidłowy rozmiar danych"},
-                    400
-                )
-
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length <= 0 or content_length > MAX_REQUEST_BYTES:
+                self.send_json({"error": "Nieprawidłowy rozmiar żądania."}, 400)
                 return
 
-            data = json.loads(
-                self.rfile.read(length)
-            )
+            raw_body = self.rfile.read(content_length)
+            data = json.loads(raw_body.decode("utf-8"))
 
-            block = node.mine_block(
-                data.get("miner", "")
-            )
+            if not isinstance(data, dict):
+                raise ValueError("Treść żądania musi być obiektem JSON.")
 
-            self.send_json(
-                block.to_dict(),
-                201
-            )
+            block = node.create_block(data.get("miner", ""))
+            self.send_json({
+                "message": "Wykopano blok w lokalnym prototypie.",
+                "block": block.to_dict(),
+                "reward": format_coins(block.reward_units),
+            }, 201)
 
-        except (
-            ValueError,
-            json.JSONDecodeError
-        ) as error:
+        except (ValueError, json.JSONDecodeError) as error:
+            self.send_json({"error": str(error)}, 400)
+        except Exception as error:
+            self.send_json({"error": f"Błąd serwera: {error}"}, 500)
 
-            self.send_json(
-                {"error": str(error)},
-                400
-            )
-
-        except Exception:
-
-            self.send_json(
-                {"error": "Wystąpił błąd serwera"},
-                500
-            )
-
-    def log_message(self, format, *args):
-        return
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Standardowy log serwera, bez wypisywania danych żądań do użytkownika.
+        print("[FinanseCoin API]", fmt % args)
 
 
-# =====================================
+# ---------------------------------------------------------------------------
 # START
-# =====================================
+# ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
+def main() -> None:
+    print("=" * 54)
+    print(" FINANSECOIN NETWORK — PROTOTYP LOKALNY")
+    print(f" Symbol: {COIN}")
+    print(f" Bloki: {len(node.chain)}")
+    print(f" Wykopano: {format_coins(node.mined_supply())} FNC")
+    print(f" Poprawność łańcucha: {node.validate_chain()}")
+    print(f" API: http://{API_HOST}:{API_PORT}")
+    print("=" * 54)
+    print("Ten program nie jest gotową kryptowalutą produkcyjną.")
 
-    print("================================")
-    print(" FINANSECOIN NETWORK")
-    print(" Symbol: FNC")
-    print("================================")
-
-    print("Liczba bloków:", len(node.chain))
-
-    print(
-        "Wykopane FNC:",
-        node.status()["mined_supply"]
-    )
-
-    print("Blockchain poprawny:", node.validate_chain())
-
-    print("API: http://127.0.0.1:8332")
-
-    server = HTTPServer(
-        ("127.0.0.1", 8332),
-        APIHandler
-    )
-
-    print("Węzeł FinanseCoin uruchomiony.")
-
+    server = ThreadingHTTPServer((API_HOST, API_PORT), APIHandler)
     try:
         server.serve_forever()
-
     except KeyboardInterrupt:
-        print("Zatrzymywanie węzła...")
-
+        print("\nZatrzymywanie węzła FinanseCoin...")
     finally:
         server.server_close()
+
+
+if __name__ == "__main__":
+    main()
